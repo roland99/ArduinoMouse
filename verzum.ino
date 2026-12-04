@@ -108,7 +108,7 @@ constexpr unsigned long MIN_CAMERA_BUTTON_PAUSE = 50UL, MAX_CAMERA_BUTTON_PAUSE 
 constexpr unsigned long MIN_CAMERA_TURNAROUND_DELAY = 800UL, MAX_CAMERA_TURNAROUND_DELAY = 2200UL;
 constexpr unsigned long CAMERA_RETURN_CAPTURE_DELAY = 250UL; // Minimum hold before return motion
 constexpr unsigned long CAMERA_SETTLE_DELAY = 80UL;
-constexpr bool CAMERA_TRACE_ENABLED = false; // Log completed camera holds in Serial Monitor (115200)
+constexpr bool CAMERA_TRACE_ENABLED = true; // Log completed camera holds in Serial Monitor (115200)
 static_assert(MIN_DRAGS_PER_CAMERA_SWEEP > 0
   && MAX_DRAGS_PER_CAMERA_SWEEP >= MIN_DRAGS_PER_CAMERA_SWEEP
   && MIN_CAMERA_SWEEP_X > 0 && MAX_CAMERA_SWEEP_X >= MIN_CAMERA_SWEEP_X

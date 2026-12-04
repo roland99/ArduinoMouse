@@ -1,0 +1,1 @@
+powershell.exe -NoProfile -STA -File .\tools\trace-camera-input.ps1
