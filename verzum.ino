@@ -106,7 +106,9 @@ constexpr int MIN_CAMERA_REST_PERCENT = 1, MAX_CAMERA_REST_PERCENT = 5;
 constexpr unsigned long MIN_CAMERA_MOVE_DURATION = 450UL, MAX_CAMERA_MOVE_DURATION = 950UL;
 constexpr unsigned long MIN_CAMERA_BUTTON_PAUSE = 50UL, MAX_CAMERA_BUTTON_PAUSE = 120UL;
 constexpr unsigned long MIN_CAMERA_TURNAROUND_DELAY = 800UL, MAX_CAMERA_TURNAROUND_DELAY = 2200UL;
+constexpr unsigned long CAMERA_RETURN_CAPTURE_DELAY = 250UL; // Minimum hold before return motion
 constexpr unsigned long CAMERA_SETTLE_DELAY = 80UL;
+constexpr bool CAMERA_TRACE_ENABLED = false; // Log completed camera holds in Serial Monitor (115200)
 static_assert(MIN_DRAGS_PER_CAMERA_SWEEP > 0
   && MAX_DRAGS_PER_CAMERA_SWEEP >= MIN_DRAGS_PER_CAMERA_SWEEP
   && MIN_CAMERA_SWEEP_X > 0 && MAX_CAMERA_SWEEP_X >= MIN_CAMERA_SWEEP_X
@@ -909,12 +911,14 @@ void dragTo(int targetX, int targetY) {
 // CAMERA SWEEP AND RETURN
 // ==========================================
 
-void dragCameraTo(int targetX, int targetY, float bend, unsigned long duration) {
+void dragCameraTo(int targetX, int targetY, float bend, unsigned long duration, bool returning) {
   int startX = cameraX;
   int startY = cameraY;
+  unsigned long buttonPause = randomPause(MIN_CAMERA_BUTTON_PAUSE, MAX_CAMERA_BUTTON_PAUSE);
+  if (returning) buttonPause = max(buttonPause, CAMERA_RETURN_CAPTURE_DELAY);
 
   Mouse.press(MOUSE_RIGHT);
-  delay(randomPause(MIN_CAMERA_BUTTON_PAUSE, MAX_CAMERA_BUTTON_PAUSE));
+  delay(buttonPause);
 
   unsigned long started = millis();
   while (true) {
@@ -931,6 +935,16 @@ void dragCameraTo(int targetX, int targetY, float bend, unsigned long duration) 
   sendRelativePosition(targetX, targetY, cameraX, cameraY);
   delay(randomPause(MIN_CAMERA_BUTTON_PAUSE, MAX_CAMERA_BUTTON_PAUSE));
   Mouse.release(MOUSE_RIGHT);
+
+  if (CAMERA_TRACE_ENABLED && Serial) {
+    Serial.print(returning ? F("camera return") : F("camera sweep"));
+    Serial.print(F(" released at ms="));
+    Serial.print(millis());
+    Serial.print(F(" commanded dx="));
+    Serial.print(cameraX - startX);
+    Serial.print(F(" dy="));
+    Serial.println(cameraY - startY);
+  }
 }
 
 int randomCameraRestOffset(int sweep) {
@@ -960,9 +974,9 @@ void maybeSweepCamera() {
   unsigned long duration = randomPause(MIN_CAMERA_MOVE_DURATION, MAX_CAMERA_MOVE_DURATION);
 
   // Complete both holds before starting the normal inter-drag wait.
-  dragCameraTo(targetX, targetY, bend, duration);
+  dragCameraTo(targetX, targetY, bend, duration, false);
   delay(randomPause(MIN_CAMERA_TURNAROUND_DELAY, MAX_CAMERA_TURNAROUND_DELAY));
-  dragCameraTo(restX, restY, bend, duration);
+  dragCameraTo(restX, restY, bend, duration, true);
   delay(CAMERA_SETTLE_DELAY);
 }
 
@@ -1022,6 +1036,7 @@ void setup() {
 
   Mouse.begin();
   Keyboard.begin();
+  if (CAMERA_TRACE_ENABLED) Serial.begin(115200);
 
   // Initialize random number generator
   randomSeed(analogRead(A0) + micros());
