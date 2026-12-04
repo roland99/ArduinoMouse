@@ -1,5 +1,6 @@
 #include <Mouse.h>
 #include <Keyboard.h>
+#include <limits.h>
 #include <math.h>
 
 // Requires a board with native USB Mouse/Keyboard support (e.g. Leonardo/Micro).
@@ -57,6 +58,36 @@ constexpr unsigned long MIN_CTRL_LEAD = 60UL, MAX_CTRL_LEAD = 180UL;
 constexpr unsigned long MIN_MOUSE_LEAD = 45UL, MAX_MOUSE_LEAD = 140UL;
 constexpr unsigned long MIN_MOUSE_RELEASE_DELAY = 60UL, MAX_MOUSE_RELEASE_DELAY = 200UL;
 constexpr unsigned long MIN_CTRL_RELEASE_DELAY = 35UL, MAX_CTRL_RELEASE_DELAY = 120UL;
+
+// ==========================================
+// RIGHT-DRAG CAMERA CONFIGURATION
+// ==========================================
+
+// Enable only if the app restores the pointer and uses reversible relative input.
+constexpr bool CAMERA_SWEEP_ENABLED = true;
+constexpr int MIN_DRAGS_PER_CAMERA_SWEEP = 2, MAX_DRAGS_PER_CAMERA_SWEEP = 5;
+// Excursions from the startup view, in HID counts. Each axis can go either way.
+constexpr int MIN_CAMERA_SWEEP_X = 240, MAX_CAMERA_SWEEP_X = 500;
+constexpr int MIN_CAMERA_SWEEP_Y = 24, MAX_CAMERA_SWEEP_Y = 64;
+constexpr float MIN_CAMERA_ARC_BEND = 0.12f, MAX_CAMERA_ARC_BEND = 0.22f; // Fraction of Y travel
+// Residual per axis, as a percentage of the sweep on that axis, NOT a camera angle.
+// The return target is always relative to startup; these offsets never accumulate.
+constexpr int MIN_CAMERA_REST_PERCENT = 1, MAX_CAMERA_REST_PERCENT = 5;
+constexpr unsigned long MIN_CAMERA_MOVE_DURATION = 450UL, MAX_CAMERA_MOVE_DURATION = 950UL;
+constexpr unsigned long MIN_CAMERA_BUTTON_PAUSE = 50UL, MAX_CAMERA_BUTTON_PAUSE = 120UL;
+constexpr unsigned long CAMERA_SETTLE_DELAY = 80UL;
+static_assert(MIN_DRAGS_PER_CAMERA_SWEEP > 0
+  && MAX_DRAGS_PER_CAMERA_SWEEP >= MIN_DRAGS_PER_CAMERA_SWEEP
+  && MIN_CAMERA_SWEEP_X > 0 && MAX_CAMERA_SWEEP_X >= MIN_CAMERA_SWEEP_X
+  && MIN_CAMERA_SWEEP_Y >= 0 && MAX_CAMERA_SWEEP_Y >= MIN_CAMERA_SWEEP_Y
+  && MAX_CAMERA_SWEEP_X <= INT_MAX / 2 && MAX_CAMERA_SWEEP_Y <= INT_MAX / 2
+  && MIN_CAMERA_ARC_BEND >= 0.0f && MAX_CAMERA_ARC_BEND >= MIN_CAMERA_ARC_BEND
+  && MAX_CAMERA_ARC_BEND <= 0.25f
+  && MIN_CAMERA_REST_PERCENT >= 0 && MAX_CAMERA_REST_PERCENT >= MIN_CAMERA_REST_PERCENT
+  && MAX_CAMERA_REST_PERCENT <= 5
+  && MIN_CAMERA_MOVE_DURATION > 0 && MAX_CAMERA_MOVE_DURATION >= MIN_CAMERA_MOVE_DURATION
+  && MAX_CAMERA_BUTTON_PAUSE >= MIN_CAMERA_BUTTON_PAUSE,
+  "Camera sweep ranges must be ordered; rest must stay within 0-5%");
 
 // ==========================================
 // MOVEMENT CONFIGURATION
@@ -228,6 +259,13 @@ float cyclePace = 1.0f;
 float paceGoal = 1.0f;
 int paceCyclesLeft = 0;
 
+// The app captures the pointer during a right drag. Keep camera counts separate.
+int cameraX = 0, cameraY = 0;
+int cameraRestX = 0, cameraRestY = 0;
+int dragsUntilCameraSweep = 0;
+float cameraArcBend = 0.0f;
+bool cameraReturnPending = false;
+
 // ==========================================
 // SQUARE DEFINITIONS
 // ==========================================
@@ -363,25 +401,28 @@ void constrainTarget(int &x, int &y, int squareIndex) {
   }
 }
 
-void sendPosition(int x, int y, int squareIndex) {
-  constrainTarget(x, y, squareIndex);
-
-  while (x != currentX || y != currentY) {
-    int dx = x - currentX;
-    int dy = y - currentY;
+void sendRelativePosition(int x, int y, int &positionX, int &positionY) {
+  while (x != positionX || y != positionY) {
+    int dx = x - positionX;
+    int dy = y - positionY;
     int largest = max(abs(dx), abs(dy));
     float scale = largest > 127 ? 127.0f / largest : 1.0f;
     int stepX = (int)round(dx * scale);
     int stepY = (int)round(dy * scale);
 
     Mouse.move(stepX, stepY, 0);
-    currentX += stepX;
-    currentY += stepY;
+    positionX += stepX;
+    positionY += stepY;
 
-    if (x != currentX || y != currentY) {
+    if (x != positionX || y != positionY) {
       delay(REPORT_INTERVAL);
     }
   }
+}
+
+void sendPosition(int x, int y, int squareIndex) {
+  constrainTarget(x, y, squareIndex);
+  sendRelativePosition(x, y, currentX, currentY);
 }
 
 // Bounded Bezier reaches with zero endpoint acceleration and continuous sway.
@@ -745,10 +786,79 @@ void dragTo(int targetX, int targetY) {
 }
 
 // ==========================================
+// CAMERA SWEEP AND RETURN
+// ==========================================
+
+void dragCameraTo(int targetX, int targetY, float bend) {
+  int startX = cameraX;
+  int startY = cameraY;
+  unsigned long duration = randomPause(MIN_CAMERA_MOVE_DURATION, MAX_CAMERA_MOVE_DURATION);
+
+  Mouse.press(MOUSE_RIGHT);
+  delay(randomPause(MIN_CAMERA_BUTTON_PAUSE, MAX_CAMERA_BUTTON_PAUSE));
+
+  unsigned long started = millis();
+  while (true) {
+    unsigned long frameStarted = millis();
+    unsigned long elapsed = frameStarted - started;
+    if (elapsed >= duration) break;
+
+    float t = smoothProgress((float)elapsed / duration, 1.0f);
+    int x = (int)round(startX + (targetX - startX) * t);
+    int y = (int)round(startY + (targetY - startY) * t + bend * (4.0f * t * (1.0f - t)));
+    sendRelativePosition(x, y, cameraX, cameraY);
+    paceFrame(frameStarted, started, duration);
+  }
+  sendRelativePosition(targetX, targetY, cameraX, cameraY);
+
+  delay(randomPause(MIN_CAMERA_BUTTON_PAUSE, MAX_CAMERA_BUTTON_PAUSE));
+  Mouse.release(MOUSE_RIGHT);
+}
+
+int randomCameraRestOffset(int sweep) {
+  long magnitude = abs(sweep);
+  int minimum = (magnitude * MIN_CAMERA_REST_PERCENT + 99) / 100;
+  int maximum = magnitude * MAX_CAMERA_REST_PERCENT / 100;
+  if (minimum > maximum) return 0; // No whole HID count fits this range.
+  int offset = random(minimum, maximum + 1);
+  return random(0, 2) == 0 ? -offset : offset;
+}
+
+void maybeSweepCamera() {
+  if (!CAMERA_SWEEP_ENABLED) return;
+  if (dragsUntilCameraSweep == 0) {
+    dragsUntilCameraSweep = random(MIN_DRAGS_PER_CAMERA_SWEEP, MAX_DRAGS_PER_CAMERA_SWEEP + 1L);
+  }
+  if (--dragsUntilCameraSweep != 0) return;
+
+  int targetX = random(MIN_CAMERA_SWEEP_X, MAX_CAMERA_SWEEP_X + 1);
+  int targetY = random(MIN_CAMERA_SWEEP_Y, MAX_CAMERA_SWEEP_Y + 1);
+  if (random(0, 2) == 0) targetX = -targetX;
+  if (random(0, 2) == 0) targetY = -targetY;
+  cameraArcBend = abs(targetY - cameraY) * randomFloat(MIN_CAMERA_ARC_BEND, MAX_CAMERA_ARC_BEND);
+  if (random(0, 2) == 0) cameraArcBend = -cameraArcBend;
+
+  dragCameraTo(targetX, targetY, cameraArcBend);
+  cameraRestX = randomCameraRestOffset(cameraX);
+  cameraRestY = randomCameraRestOffset(cameraY);
+  cameraReturnPending = true;
+}
+
+void returnCameraIfPending() {
+  if (!cameraReturnPending) return;
+
+  // The same bow retraces the sweep in reverse, with a small endpoint adjustment.
+  dragCameraTo(cameraRestX, cameraRestY, cameraArcBend);
+  delay(CAMERA_SETTLE_DELAY);
+  cameraReturnPending = false;
+}
+
+// ==========================================
 // MAIN AUTOMATION CYCLE
 // ==========================================
 
 void runCycle() {
+  returnCameraIfPending();
 
   if (paceCyclesLeft == 0) {
     paceGoal = randomFloat(MIN_CYCLE_PACE, MAX_CYCLE_PACE);
@@ -788,6 +898,7 @@ void runCycle() {
 
   // Perform CTRL + left mouse drag
   dragTo(destinationX, destinationY);
+  maybeSweepCamera();
 
   waitWithWandering();
 }
