@@ -44,7 +44,7 @@ constexpr unsigned long MIN_WAIT = 13000UL;
 constexpr unsigned long MAX_WAIT = 39000UL;
 
 // Idle mouse movement is chosen separately from keyboard taps.
-constexpr int IDLE_MOVEMENT_PERCENT = 60;
+constexpr int IDLE_MOVEMENT_PERCENT = 70;
 
 // Idle bursts: delay before the first burst, between bursts, and between gestures.
 constexpr unsigned long MIN_FIRST_BURST_DELAY = 600UL, MAX_FIRST_BURST_DELAY = 3500UL;
@@ -97,14 +97,15 @@ static_assert(IU_START_PERCENT >= 0 && CVB_SEQUENCE_PERCENT >= 0
 constexpr bool CAMERA_SWEEP_ENABLED = true;
 constexpr int MIN_DRAGS_PER_CAMERA_SWEEP = 2, MAX_DRAGS_PER_CAMERA_SWEEP = 5;
 // Excursions from the startup view, in HID counts. Each axis can go either way.
-constexpr int MIN_CAMERA_SWEEP_X = 240, MAX_CAMERA_SWEEP_X = 500;
-constexpr int MIN_CAMERA_SWEEP_Y = 24, MAX_CAMERA_SWEEP_Y = 64;
+constexpr int MIN_CAMERA_SWEEP_X = 48, MAX_CAMERA_SWEEP_X = 100;
+constexpr int MIN_CAMERA_SWEEP_Y = 5, MAX_CAMERA_SWEEP_Y = 13;
 constexpr float MIN_CAMERA_ARC_BEND = 0.12f, MAX_CAMERA_ARC_BEND = 0.22f; // Fraction of Y travel
 // Residual per axis, as a percentage of the sweep on that axis, NOT a camera angle.
 // The return target is always relative to startup; these offsets never accumulate.
 constexpr int MIN_CAMERA_REST_PERCENT = 1, MAX_CAMERA_REST_PERCENT = 5;
 constexpr unsigned long MIN_CAMERA_MOVE_DURATION = 450UL, MAX_CAMERA_MOVE_DURATION = 950UL;
 constexpr unsigned long MIN_CAMERA_BUTTON_PAUSE = 50UL, MAX_CAMERA_BUTTON_PAUSE = 120UL;
+constexpr unsigned long MIN_CAMERA_TURNAROUND_DELAY = 800UL, MAX_CAMERA_TURNAROUND_DELAY = 2200UL;
 constexpr unsigned long CAMERA_SETTLE_DELAY = 80UL;
 static_assert(MIN_DRAGS_PER_CAMERA_SWEEP > 0
   && MAX_DRAGS_PER_CAMERA_SWEEP >= MIN_DRAGS_PER_CAMERA_SWEEP
@@ -116,6 +117,7 @@ static_assert(MIN_DRAGS_PER_CAMERA_SWEEP > 0
   && MIN_CAMERA_REST_PERCENT >= 0 && MAX_CAMERA_REST_PERCENT >= MIN_CAMERA_REST_PERCENT
   && MAX_CAMERA_REST_PERCENT <= 5
   && MIN_CAMERA_MOVE_DURATION > 0 && MAX_CAMERA_MOVE_DURATION >= MIN_CAMERA_MOVE_DURATION
+  && MIN_CAMERA_TURNAROUND_DELAY > 0 && MAX_CAMERA_TURNAROUND_DELAY >= MIN_CAMERA_TURNAROUND_DELAY
   && MAX_CAMERA_BUTTON_PAUSE >= MIN_CAMERA_BUTTON_PAUSE,
   "Camera sweep ranges must be ordered; rest must stay within 0-5%");
 
@@ -291,10 +293,7 @@ int paceCyclesLeft = 0;
 
 // The app captures the pointer during a right drag. Keep camera counts separate.
 int cameraX = 0, cameraY = 0;
-int cameraRestX = 0, cameraRestY = 0;
 int dragsUntilCameraSweep = 0;
-float cameraArcBend = 0.0f;
-bool cameraReturnPending = false;
 
 enum class IUPhase { Idle, FirstU, SecondU, ClosingI };
 IUPhase iuPhase = IUPhase::Idle;
@@ -910,10 +909,9 @@ void dragTo(int targetX, int targetY) {
 // CAMERA SWEEP AND RETURN
 // ==========================================
 
-void dragCameraTo(int targetX, int targetY, float bend) {
+void dragCameraTo(int targetX, int targetY, float bend, unsigned long duration) {
   int startX = cameraX;
   int startY = cameraY;
-  unsigned long duration = randomPause(MIN_CAMERA_MOVE_DURATION, MAX_CAMERA_MOVE_DURATION);
 
   Mouse.press(MOUSE_RIGHT);
   delay(randomPause(MIN_CAMERA_BUTTON_PAUSE, MAX_CAMERA_BUTTON_PAUSE));
@@ -931,7 +929,6 @@ void dragCameraTo(int targetX, int targetY, float bend) {
     paceFrame(frameStarted, started, duration);
   }
   sendRelativePosition(targetX, targetY, cameraX, cameraY);
-
   delay(randomPause(MIN_CAMERA_BUTTON_PAUSE, MAX_CAMERA_BUTTON_PAUSE));
   Mouse.release(MOUSE_RIGHT);
 }
@@ -956,22 +953,17 @@ void maybeSweepCamera() {
   int targetY = random(MIN_CAMERA_SWEEP_Y, MAX_CAMERA_SWEEP_Y + 1);
   if (random(0, 2) == 0) targetX = -targetX;
   if (random(0, 2) == 0) targetY = -targetY;
-  cameraArcBend = abs(targetY - cameraY) * randomFloat(MIN_CAMERA_ARC_BEND, MAX_CAMERA_ARC_BEND);
-  if (random(0, 2) == 0) cameraArcBend = -cameraArcBend;
+  float bend = abs(targetY - cameraY) * randomFloat(MIN_CAMERA_ARC_BEND, MAX_CAMERA_ARC_BEND);
+  if (random(0, 2) == 0) bend = -bend;
+  int restX = randomCameraRestOffset(targetX);
+  int restY = randomCameraRestOffset(targetY);
+  unsigned long duration = randomPause(MIN_CAMERA_MOVE_DURATION, MAX_CAMERA_MOVE_DURATION);
 
-  dragCameraTo(targetX, targetY, cameraArcBend);
-  cameraRestX = randomCameraRestOffset(cameraX);
-  cameraRestY = randomCameraRestOffset(cameraY);
-  cameraReturnPending = true;
-}
-
-void returnCameraIfPending() {
-  if (!cameraReturnPending) return;
-
-  // The same bow retraces the sweep in reverse, with a small endpoint adjustment.
-  dragCameraTo(cameraRestX, cameraRestY, cameraArcBend);
+  // Complete both holds before starting the normal inter-drag wait.
+  dragCameraTo(targetX, targetY, bend, duration);
+  delay(randomPause(MIN_CAMERA_TURNAROUND_DELAY, MAX_CAMERA_TURNAROUND_DELAY));
+  dragCameraTo(restX, restY, bend, duration);
   delay(CAMERA_SETTLE_DELAY);
-  cameraReturnPending = false;
 }
 
 // ==========================================
@@ -979,8 +971,6 @@ void returnCameraIfPending() {
 // ==========================================
 
 void runCycle() {
-  returnCameraIfPending();
-
   if (paceCyclesLeft == 0) {
     paceGoal = randomFloat(MIN_CYCLE_PACE, MAX_CYCLE_PACE);
     paceCyclesLeft = random(MIN_PACE_CYCLES, MAX_PACE_CYCLES + 1);
