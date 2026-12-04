@@ -20,8 +20,9 @@ const int SQUARE_SIZE = 300;
 const int LEFT_X = 450;
 const int RIGHT_X = SCREEN_WIDTH - 450 - SQUARE_SIZE;
 
-const int TOP_Y = 300;
-const int BOTTOM_Y = SCREEN_HEIGHT - 300 - SQUARE_SIZE;
+const int VERTICAL_MARGIN = 200;
+const int TOP_Y = VERTICAL_MARGIN;
+const int BOTTOM_Y = SCREEN_HEIGHT - VERTICAL_MARGIN - SQUARE_SIZE;
 
 // ==========================================
 // TIMING CONFIGURATION
@@ -40,6 +41,9 @@ const int IDLE_MOVEMENT_PERCENT = 80;
 // ==========================================
 
 const unsigned long REPORT_INTERVAL = 8UL;
+// Each movement gets a new multiplier; pauses and button timings are unchanged.
+const float MIN_SPEED_MULTIPLIER = 2.0f;
+const float MAX_SPEED_MULTIPLIER = 5.0f;
 const float PI_F = 3.14159265f;
 const int EDGE_MARGIN = 12;
 
@@ -120,6 +124,11 @@ float randomFloat(float minimum, float maximum) {
   return minimum + (maximum - minimum) * (random(0, 10001) / 10000.0f);
 }
 
+unsigned long acceleratedDuration(unsigned long duration) {
+  float speedMultiplier = randomFloat(MIN_SPEED_MULTIPLIER, MAX_SPEED_MULTIPLIER);
+  return (unsigned long)(duration / speedMultiplier);
+}
+
 unsigned long randomPause(unsigned long minimum, unsigned long maximum) {
   float fraction = (randomFloat(0.0f, 1.0f) + randomFloat(0.0f, 1.0f)) * 0.5f;
   return minimum + (unsigned long)((maximum - minimum) * fraction);
@@ -153,7 +162,7 @@ unsigned long movementDuration(float distance, float pace) {
     * cyclePace * pace * randomFloat(0.78f, 1.28f);
   float minimum = 120.0f + distance * 0.3f;
   intended = max(intended, minimum);
-  return (unsigned long)constrain(intended, 120.0f, 3600.0f);
+  return acceleratedDuration((unsigned long)constrain(intended, 120.0f, 3600.0f));
 }
 
 void constrainTarget(int &x, int &y, int squareIndex) {
@@ -276,7 +285,8 @@ void moveHuman(int targetX, int targetY, int squareIndex, bool dragging) {
     if (nearX != targetX || nearY != targetY) {
       moveSegment(nearX, nearY, duration, restlessness, squareIndex);
       delay(randomPause(20UL, 85UL));
-      moveSegment(targetX, targetY, randomPause(120UL, 260UL), 0.4f, squareIndex);
+      unsigned long correctionDuration = acceleratedDuration(randomPause(120UL, 260UL));
+      moveSegment(targetX, targetY, correctionDuration, 0.4f, squareIndex);
       return;
     }
   }
