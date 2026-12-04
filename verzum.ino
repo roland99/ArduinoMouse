@@ -43,7 +43,7 @@ constexpr int INITIAL_DELAY = 10000;
 constexpr unsigned long MIN_WAIT = 13000UL;
 constexpr unsigned long MAX_WAIT = 39000UL;
 
-// Other waits stay completely still. Idle gestures never press keys or buttons.
+// Idle mouse movement is chosen separately from keyboard taps.
 constexpr int IDLE_MOVEMENT_PERCENT = 60;
 
 // Idle bursts: delay before the first burst, between bursts, and between gestures.
@@ -58,6 +58,36 @@ constexpr unsigned long MIN_CTRL_LEAD = 60UL, MAX_CTRL_LEAD = 180UL;
 constexpr unsigned long MIN_MOUSE_LEAD = 45UL, MAX_MOUSE_LEAD = 140UL;
 constexpr unsigned long MIN_MOUSE_RELEASE_DELAY = 60UL, MAX_MOUSE_RELEASE_DELAY = 200UL;
 constexpr unsigned long MIN_CTRL_RELEASE_DELAY = 35UL, MAX_CTRL_RELEASE_DELAY = 120UL;
+
+// ==========================================
+// IDLE KEYBOARD CONFIGURATION
+// ==========================================
+
+// At most one keyboard action per wait: a due P pair takes priority over C/V/B,
+// which takes priority over an I/U step. Disable P and set both chances to 0
+// to disable idle keys entirely.
+constexpr bool P_PAIR_ENABLED = true;
+constexpr int MIN_CYCLES_PER_P_PAIR = 20, MAX_CYCLES_PER_P_PAIR = 40;
+constexpr unsigned long MIN_P_REPEAT_DELAY = 3000UL, MAX_P_REPEAT_DELAY = 10000UL;
+constexpr int IU_START_PERCENT = 25;
+constexpr int IU_WITH_U_PERCENT = 80; // Otherwise I -> I, also in separate waits
+constexpr int CVB_SEQUENCE_PERCENT = 7;
+constexpr int MIN_CVB_KEYS = 1, MAX_CVB_KEYS = 3;
+constexpr unsigned long MIN_IDLE_KEY_LEAD = 400UL, MAX_IDLE_KEY_LEAD = 1600UL;
+constexpr unsigned long MIN_IDLE_KEY_HOLD = 35UL, MAX_IDLE_KEY_HOLD = 80UL;
+constexpr unsigned long MIN_CVB_KEY_GAP = 120UL, MAX_CVB_KEY_GAP = 350UL;
+constexpr unsigned long MIN_CVB_REPEAT_DELAY = 2000UL, MAX_CVB_REPEAT_DELAY = 4000UL;
+static_assert(IU_START_PERCENT >= 0 && CVB_SEQUENCE_PERCENT >= 0
+  && IU_START_PERCENT + CVB_SEQUENCE_PERCENT <= 100
+  && IU_WITH_U_PERCENT >= 0 && IU_WITH_U_PERCENT <= 100
+  && MIN_CVB_KEYS >= 1 && MAX_CVB_KEYS <= 3 && MIN_CVB_KEYS <= MAX_CVB_KEYS
+  && MIN_IDLE_KEY_LEAD <= MAX_IDLE_KEY_LEAD
+  && MIN_IDLE_KEY_HOLD > 0 && MIN_IDLE_KEY_HOLD <= MAX_IDLE_KEY_HOLD
+  && MIN_CYCLES_PER_P_PAIR > 0 && MIN_CYCLES_PER_P_PAIR <= MAX_CYCLES_PER_P_PAIR
+  && MIN_P_REPEAT_DELAY > MAX_IDLE_KEY_HOLD && MIN_P_REPEAT_DELAY <= MAX_P_REPEAT_DELAY
+  && MIN_CVB_KEY_GAP <= MAX_CVB_KEY_GAP
+  && MIN_CVB_REPEAT_DELAY > MAX_IDLE_KEY_HOLD && MIN_CVB_REPEAT_DELAY <= MAX_CVB_REPEAT_DELAY,
+  "Idle keyboard chances, counts, and timing ranges must be valid");
 
 // ==========================================
 // RIGHT-DRAG CAMERA CONFIGURATION
@@ -265,6 +295,10 @@ int cameraRestX = 0, cameraRestY = 0;
 int dragsUntilCameraSweep = 0;
 float cameraArcBend = 0.0f;
 bool cameraReturnPending = false;
+
+enum class IUPhase { Idle, FirstU, SecondU, ClosingI };
+IUPhase iuPhase = IUPhase::Idle;
+int cyclesUntilPPair = 0;
 
 // ==========================================
 // SQUARE DEFINITIONS
@@ -721,16 +755,103 @@ bool moveIdleGesture(unsigned long budget) {
   return true;
 }
 
-// Pauses, reaches, arcs and loops share the wait budget; a late gesture is
-// skipped rather than sped up or allowed to extend the wait.
+unsigned long tapIdleKey(char key) {
+  unsigned long hold = randomPause(MIN_IDLE_KEY_HOLD, MAX_IDLE_KEY_HOLD);
+  Keyboard.press(key);
+  unsigned long pressedAt = millis();
+  delay(hold);
+  Keyboard.release(key);
+  return pressedAt;
+}
+
+void advanceIUSequence() {
+  switch (iuPhase) {
+    case IUPhase::Idle:
+      tapIdleKey('i');
+      iuPhase = random(0, 100) < IU_WITH_U_PERCENT ? IUPhase::FirstU : IUPhase::ClosingI;
+      break;
+    case IUPhase::FirstU:
+      tapIdleKey('u');
+      iuPhase = IUPhase::SecondU;
+      break;
+    case IUPhase::SecondU:
+      tapIdleKey('u');
+      iuPhase = IUPhase::ClosingI;
+      break;
+    case IUPhase::ClosingI:
+      tapIdleKey('i');
+      iuPhase = IUPhase::Idle;
+      break;
+  }
+}
+
+void tapCVBSequence(int count, unsigned long repeatDelay) {
+  char keys[] = {'c', 'v', 'b'};
+  unsigned long lastPressed = 0;
+  for (int i = 0; i < count; ++i) {
+    int next = random(i, sizeof(keys));
+    char key = keys[next];
+    keys[next] = keys[i];
+    keys[i] = key;
+    if (i > 0) delay(randomPause(MIN_CVB_KEY_GAP, MAX_CVB_KEY_GAP));
+    lastPressed = tapIdleKey(key);
+  }
+  delay(remainingTime(lastPressed, repeatDelay));
+  tapIdleKey(keys[count - 1]);
+}
+
+bool maybeTapPPair(unsigned long started, unsigned long waitTime) {
+  if (!P_PAIR_ENABLED) return false;
+  if (cyclesUntilPPair > 0 && --cyclesUntilPPair > 0) return false;
+
+  unsigned long lead = randomPause(MIN_IDLE_KEY_LEAD, MAX_IDLE_KEY_LEAD);
+  unsigned long repeatDelay = randomPause(MIN_P_REPEAT_DELAY, MAX_P_REPEAT_DELAY);
+  // Keep the pair due if this wait is too short to finish both taps.
+  if (remainingTime(started, waitTime) < lead + repeatDelay + MAX_IDLE_KEY_HOLD) return false;
+
+  delay(lead);
+  unsigned long pressedAt = tapIdleKey('p');
+  delay(remainingTime(pressedAt, repeatDelay));
+  tapIdleKey('p');
+  cyclesUntilPPair = random(MIN_CYCLES_PER_P_PAIR, MAX_CYCLES_PER_P_PAIR + 1L);
+  return true;
+}
+
+void maybeTapIdleKeys(unsigned long started, unsigned long waitTime) {
+  if (maybeTapPPair(started, waitTime)) return;
+  if (IU_START_PERCENT == 0 && CVB_SEQUENCE_PERCENT == 0) return;
+
+  int choice = random(0, 100);
+  bool cvb = choice < CVB_SEQUENCE_PERCENT;
+  if (!cvb && iuPhase == IUPhase::Idle && choice >= CVB_SEQUENCE_PERCENT + IU_START_PERCENT) return;
+
+  unsigned long lead = randomPause(MIN_IDLE_KEY_LEAD, MAX_IDLE_KEY_LEAD);
+  if (cvb) {
+    int count = random(MIN_CVB_KEYS, MAX_CVB_KEYS + 1);
+    unsigned long repeatDelay = randomPause(MIN_CVB_REPEAT_DELAY, MAX_CVB_REPEAT_DELAY);
+    // Reserve room for the entire burst, including the final key's repeat.
+    unsigned long needed = lead + (count - 1) * (MAX_IDLE_KEY_HOLD + MAX_CVB_KEY_GAP)
+      + repeatDelay + MAX_IDLE_KEY_HOLD;
+    if (remainingTime(started, waitTime) < needed) return;
+    delay(lead);
+    tapCVBSequence(count, repeatDelay);
+  } else if (remainingTime(started, waitTime) >= lead + MAX_IDLE_KEY_HOLD) {
+    delay(lead);
+    advanceIUSequence();
+  }
+}
+
+// Keyboard taps and mouse wandering share the existing inter-drag wait budget.
 void waitWithWandering() {
   unsigned long waitTime = randomPause(MIN_WAIT, MAX_WAIT);
-  if (random(0, 100) >= IDLE_MOVEMENT_PERCENT) {
-    delay(waitTime);
+  bool wander = random(0, 100) < IDLE_MOVEMENT_PERCENT;
+  unsigned long started = millis();
+  maybeTapIdleKeys(started, waitTime);
+  if (!wander) {
+    delay(remainingTime(started, waitTime));
     return;
   }
 
-  unsigned long started = millis();
   unsigned long nextBurst = randomPause(MIN_FIRST_BURST_DELAY, MAX_FIRST_BURST_DELAY);
 
   while (true) {
@@ -917,6 +1038,9 @@ void setup() {
   cyclePace = randomFloat(MIN_INITIAL_PACE, MAX_INITIAL_PACE);
   paceGoal = cyclePace;
   paceCyclesLeft = random(MIN_PACE_CYCLES, MAX_PACE_CYCLES + 1);
+  if (P_PAIR_ENABLED) {
+    cyclesUntilPPair = random(MIN_CYCLES_PER_P_PAIR, MAX_CYCLES_PER_P_PAIR + 1L);
+  }
 
   // IMPORTANT:
   // Manually position cursor at screen 0,0
